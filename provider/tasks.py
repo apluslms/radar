@@ -43,8 +43,102 @@ from review.dolos_reports import (
 logger = get_task_logger(__name__)
 
 
+@celery.shared_task(
+    name="provider.tasks.inspect_course_tasks",
+    soft_time_limit=15,
+    time_limit=20,
+    ignore_result=True,
+)
+def inspect_course_tasks(course_id, cache_key, lock_key):
+    from review.views import _task_belongs_to_course
+
+    try:
+        course = Course.objects.get(pk=course_id)
+        inspector = celery.current_app.control.inspect(timeout=2)
+        active = inspector.active() or {}
+        reserved = inspector.reserved() or {}
+        scheduled = inspector.scheduled() or {}
+        tasks = []
+        for state, workers in (("active", active), ("reserved", reserved), ("scheduled", scheduled)):
+            for worker, entries in workers.items():
+                for entry in entries or []:
+                    task = entry.get("request", entry)
+                    if task.get("name") == "provider.tasks.inspect_course_tasks":
+                        continue
+                    if not _task_belongs_to_course(task, course):
+                        continue
+                    task = dict(task)
+                    task["worker"] = worker
+                    task["state"] = state
+                    progress = None
+                    for progress_key in (
+                        course_progress_cache_key(task.get("id")),
+                        refresh_progress_cache_key(task.get("id")),
+                    ):
+                        progress = caches["course_report_progress"].get(progress_key)
+                        if isinstance(progress, dict):
+                            task["progress"] = progress
+                            break
+                    last_update = (
+                        progress.get("updated_at")
+                        if isinstance(progress, dict)
+                        else task.get("time_start")
+                    )
+                    if last_update:
+                        task["idle_seconds"] = max(0, int(time.time() - last_update))
+                    tasks.append(task)
+
+        signatures = {}
+        for task in tasks:
+            signature = json.dumps(
+                [task.get("name") or task.get("type"), task.get("args"), task.get("kwargs")],
+                sort_keys=True,
+                default=str,
+            )
+            signatures[signature] = signatures.get(signature, 0) + 1
+        for task in tasks:
+            signature = json.dumps(
+                [task.get("name") or task.get("type"), task.get("args"), task.get("kwargs")],
+                sort_keys=True,
+                default=str,
+            )
+            task["duplicate_count"] = signatures[signature]
+
+        error = ""
+        if not active and not reserved and not scheduled:
+            error = "No Celery workers responded. Check the broker and workers."
+        caches["course_report_progress"].set(cache_key, {
+            "status": "ready",
+            "tasks": tasks,
+            "error": error,
+        }, 30)
+    except Exception as exc:
+        logger.exception("Could not inspect Celery tasks for course %s", course_id)
+        caches["course_report_progress"].set(cache_key, {
+            "status": "failed",
+            "tasks": [],
+            "error": "Could not inspect Celery tasks: %s" % exc,
+        }, 30)
+    finally:
+        caches["course_report_progress"].delete(lock_key)
+
+
+@celery.shared_task(
+    name="provider.tasks.cancel_course_task",
+    soft_time_limit=10,
+    time_limit=15,
+    ignore_result=True,
+)
+def cancel_course_task(task_id):
+    celery.current_app.control.revoke(task_id)
+
+
 def _load_course_home_data(course, arguments, views, report_progress):
-    include_all, students_page, version = arguments
+    if len(arguments) == 3:
+        include_all, students_page, version = arguments
+        show_all_exercises = False
+    else:
+        include_all, students_page, show_all_exercises, version = arguments
     refresh_key = "course_home_refresh:%s" % course.pk
     refresh = caches["default"].get(refresh_key) == version
     metadata_started = time.monotonic()
@@ -71,7 +165,13 @@ def _load_course_home_data(course, arguments, views, report_progress):
                 )
 
     with connection.execute_wrapper(time_query):
-        result = views._build_course_home_data(course, include_all, students_page, report_progress=report_progress)
+        result = views._build_course_home_data(
+            course,
+            include_all,
+            students_page,
+            show_all_exercises=show_all_exercises,
+            report_progress=report_progress,
+        )
     logger.info(
         "Radar course-home data ready course=%s seconds=%.3f",
         course.pk, time.monotonic() - build_started,
@@ -262,7 +362,8 @@ def create_submission(
             staff.is_staff = True
             staff.save()
 
-        prepare_submission(submission, matching_start_time)
+        if settings.TOKENIZE_SUBMISSIONS:
+            prepare_submission(submission, matching_start_time)
     except InsertError as err:
         write_error(str(err), 'create_submission')
         return
@@ -283,9 +384,18 @@ def reload_exercise_submissions(exercise_id, submissions_api_url, progress_cache
         if not progress_cache_key:
             return
         try:
+            previous = caches["course_report_progress"].get(progress_cache_key)
+            payload = previous if isinstance(previous, dict) else {}
+            payload = dict(payload)
+            payload.update({
+                "phase": "reloading",
+                "submissions_done": done,
+                "submissions_total": total,
+                "updated_at": time.time(),
+            })
             caches["course_report_progress"].set(
                 progress_cache_key,
-                {"phase": "reloading", "submissions_done": done, "submissions_total": total},
+                payload,
                 60 * 60,
             )
         except Exception:
@@ -318,7 +428,7 @@ def reload_exercise_submissions(exercise_id, submissions_api_url, progress_cache
         )
         report(done, total)
     # All submissions created, now match them
-    if not DEBUG or CELERY_DEBUG:
+    if settings.TOKENIZE_SUBMISSIONS and (not DEBUG or CELERY_DEBUG):
         matcher_tasks.match_all_new_submissions_to_exercise.delay(exercise_id)
 
 
@@ -401,17 +511,22 @@ def get_full_course_config(api_user_id, course_id, has_radar_config=True):
     soft_time_limit=55 * 60,
     time_limit=60 * 60,
 )
-def refresh_course_submissions_task(self, course_key):
-    """Re-fetch every exercise's submissions from the provider, reporting
-    per-exercise progress to the cache so the UI can poll it."""
+def refresh_course_submissions_task(self, course_key, exercise_id=None):
+    """Re-fetch one exercise's submissions from the provider."""
     course = Course.objects.get(key=course_key)
     p_config = config_loaders.provider_config(course.provider)
-    full_reload = config_loaders.configured_function(p_config, "full_reload")
-    exercises = list(course.exercises.all())
+    exercises = (
+        list(course.exercises.filter(pk=exercise_id))
+        if exercise_id is not None
+        else list(course.exercises.all())
+    )
     total = len(exercises)
+    if not exercises:
+        raise ProviderTaskError("The selected exercise no longer exists in this course.")
     cache_key = refresh_progress_cache_key(self.request.id)
 
     def report(**payload):
+        payload["updated_at"] = time.time()
         try:
             caches["course_report_progress"].set(cache_key, payload, 60 * 60)
         except Exception:
@@ -428,7 +543,7 @@ def refresh_course_submissions_task(self, course_key):
             exercises_total=total,
         )
         try:
-            full_reload(exercise, p_config, progress_cache_key=cache_key)
+            _reload_exercise_submissions_sync(exercise, p_config, cache_key)
         except Exception as exc:
             logger.warning("Failed to reload exercise %s: %s", exercise.key, exc)
             failed.append({"key": exercise.key, "name": exercise.name, "error": str(exc)})
@@ -437,6 +552,21 @@ def refresh_course_submissions_task(self, course_key):
         exercises_done=total,
         exercises_total=total,
         exercises_failed=failed,
+    )
+
+
+def _reload_exercise_submissions_sync(exercise, p_config, progress_cache_key):
+    if exercise.course.provider != "a+":
+        full_reload = config_loaders.configured_function(p_config, "full_reload")
+        return full_reload(exercise, p_config, progress_cache_key=progress_cache_key)
+
+    submissions_url = aplus.build_api_url(
+        exercise.course,
+        aplus.API_SUBMISSION_LIST_URL % {"eid": exercise.key},
+        config=p_config,
+    )
+    return reload_exercise_submissions.run(
+        exercise.id, submissions_url, progress_cache_key
     )
 
 
@@ -774,6 +904,7 @@ def _make_course_report_progress_callback(
 
 
 def _report_course_progress(task, progress_cache_key, **payload):
+    payload["updated_at"] = time.time()
     try:
         caches["course_report_progress"].set(progress_cache_key, payload, 60 * 60)
     except Exception:
@@ -787,10 +918,12 @@ def _report_course_progress(task, progress_cache_key, **payload):
 @celery.shared_task(
     bind=True,
     name="provider.tasks.generate_course_dolos_task",
-    soft_time_limit=25 * 60,
-    time_limit=30 * 60,
+    soft_time_limit=4 * 60 * 60 - 60,
+    time_limit=4 * 60 * 60,
 )
-def generate_course_dolos_task(self, course_key, force=False, include_all=None):
+def generate_course_dolos_task(
+    self, course_key, force=False, include_all=None, refresh_submissions=False
+):
     """
     Generate course-wide Dolos report by analyzing each exercise separately
     and combining the results.
@@ -806,10 +939,36 @@ def generate_course_dolos_task(self, course_key, force=False, include_all=None):
     def report_progress(**payload):
         _report_course_progress(self, progress_cache_key, **payload)
 
-    exercises = _deduplicate_exercises(course.exercises.select_related("course").all())
+    exercises = [
+        exercise
+        for exercise in _deduplicate_exercises(
+            course.exercises.select_related("course").all()
+        )
+        if getattr(exercise, "accepts_file_submissions", None) is not False
+    ]
     total_exercises = len(exercises)
     if total_exercises == 0:
         raise CourseReportError("%s has no exercises configured." % course.name)
+
+    if refresh_submissions:
+        p_config = config_loaders.provider_config(course.provider)
+        for index, exercise in enumerate(exercises, start=1):
+            report_progress(
+                phase="refreshing",
+                current_exercise=exercise.name,
+                current_exercise_key=exercise.key,
+                exercises_done=index - 1,
+                exercises_total=total_exercises,
+                exercises_remaining=total_exercises - index + 1,
+            )
+            try:
+                _reload_exercise_submissions_sync(exercise, p_config, progress_cache_key)
+            except Exception as exc:
+                logger.warning(
+                    "Could not refresh submissions for exercise %s before course report: %s",
+                    exercise.key,
+                    exc,
+                )
 
     report_results = []
     failed_exercises = []

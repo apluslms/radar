@@ -27,6 +27,67 @@ from review.background import background_result, result_key, store_background_st
     CHEATERSHEET_API_TOKEN="secret",
 )
 class CreateCheatersheetComparisonTests(TestCase):
+    @patch("review.views.inspect_course_tasks.apply_async")
+    def test_task_monitor_queues_inspection_asynchronously(self, enqueue):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+        caches["course_report_progress"].clear()
+
+        response = self.client.post(
+            reverse("task_monitor", kwargs={"course_key": self.course.key})
+        )
+
+        self.assertEqual(response.json()["status"], "pending")
+        enqueue.assert_called_once()
+        self.assertEqual(enqueue.call_args.kwargs["queue"], "task_monitor")
+        self.assertEqual(
+            self.client.get(
+                reverse("task_monitor", kwargs={"course_key": self.course.key})
+            ).json()["status"],
+            "pending",
+        )
+
+    @patch("review.views.inspect_course_tasks.apply_async")
+    def test_task_monitor_keeps_previous_snapshot_during_refresh(self, _enqueue):
+        self.client.force_login(self.user)
+        store = caches["course_report_progress"]
+        store.clear()
+        course_key = "dolos_report:task_monitor:%d" % self.course.pk
+        snapshot = {"status": "ready", "tasks": [{"id": "task-1"}], "error": ""}
+        store.set(course_key, snapshot, 30)
+
+        response = self.client.post(
+            reverse("task_monitor", kwargs={"course_key": self.course.key})
+        )
+
+        self.assertEqual(response.json(), snapshot)
+
+    @patch("review.views.cancel_course_task.apply_async")
+    def test_task_monitor_only_cancels_tasks_from_course_snapshot(self, enqueue):
+        self.client.force_login(self.user)
+        store = caches["course_report_progress"]
+        store.clear()
+        snapshot_key = "dolos_report:task_monitor:%d" % self.course.pk
+        store.set(snapshot_key, {
+            "status": "ready",
+            "tasks": [{"id": "course-task"}],
+            "error": "",
+        }, 30)
+        url = reverse("task_monitor", kwargs={"course_key": self.course.key})
+
+        response = self.client.post(url, {"cancel_task": "course-task"})
+        self.assertEqual(response.status_code, 200)
+        enqueue.assert_called_once_with(
+            args=("course-task",),
+            queue="task_monitor",
+        )
+
+        enqueue.reset_mock()
+        response = self.client.post(url, {"cancel_task": "other-task"})
+        self.assertEqual(response.status_code, 400)
+        enqueue.assert_not_called()
+
     @override_settings(CACHES={
         "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "refresh-locks"},
         "course_report_progress": {
@@ -49,6 +110,9 @@ class CreateCheatersheetComparisonTests(TestCase):
         student_b = self.course.students.get(key="studentB")
         student_b.name = "Keep Bob"
         student_b.save(update_fields=["name"])
+        questionnaire = self.course.get_exercise("questionnaire")
+        questionnaire.name = "Questionnaire"
+        questionnaire.save()
         url = reverse("course_home", kwargs={"course_key": self.course.key})
         response = self.client.post(url + "?all=1&students_page=1", {"refresh_metadata": "1"})
         self.assertRedirects(response, url + "?all=1&students_page=1")
@@ -62,6 +126,12 @@ class CreateCheatersheetComparisonTests(TestCase):
                 return {"exercises": [
                     {"id": "ex1", "display_name": "Changed provider name", "is_submittable": True},
                     {"id": "ex2", "display_name": "New exercise", "is_submittable": True},
+                    {
+                        "id": "questionnaire",
+                        "display_name": "Questionnaire",
+                        "is_submittable": True,
+                        "has_submittable_files": False,
+                    },
                 ]}
             return [
                 {"student_id": "studentA", "full_name": "Updated Alice"},
@@ -80,6 +150,8 @@ class CreateCheatersheetComparisonTests(TestCase):
         self.assertEqual(self.exercise.name, "Exercise 1")
         self.assertEqual(self.exercise.override_minimum_match_tokens, 37)
         self.assertTrue(self.course.exercises.filter(key="ex2").exists())
+        questionnaire.refresh_from_db()
+        self.assertIs(questionnaire.accepts_file_submissions, False)
         self.assertEqual(self.course.students.get(key="studentA").name, "Updated Alice")
         self.assertEqual(self.course.students.get(key="studentB").name, "Keep Bob")
         self.assertTrue(self.course.students.filter(key="studentC").exists())
@@ -721,21 +793,82 @@ class CreateCheatersheetComparisonTests(TestCase):
 
     @patch("review.views.generate_course_dolos_task.delay", return_value=Mock(id="course-task"))
     def test_course_report_requests_always_force_per_exercise_reports(self, enqueue):
+        caches["default"].delete(views._course_report_lock_key(self.course))
         response = self.client.get(
             reverse("generate_course_dolos_async", kwargs={"course_key": self.course.key})
         )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "queued")
-        enqueue.assert_called_once_with(self.course.key, force=True, include_all=False)
+        enqueue.assert_called_once_with(
+            self.course.key,
+            force=True,
+            include_all=False,
+            refresh_submissions=True,
+        )
 
     @patch("review.views.generate_course_dolos_task.delay", return_value=Mock(id="all-course-task"))
     def test_course_report_regeneration_preserves_all_submissions_scope(self, enqueue):
+        caches["default"].delete(views._course_report_lock_key(self.course))
         response = self.client.get(
             reverse("generate_course_dolos_async", kwargs={"course_key": self.course.key}) + "?all=1"
         )
         self.assertEqual(response.json()["status"], "queued")
-        enqueue.assert_called_once_with(self.course.key, force=True, include_all=True)
+        enqueue.assert_called_once_with(
+            self.course.key,
+            force=True,
+            include_all=True,
+            refresh_submissions=True,
+        )
+
+    def test_course_home_hides_fileless_exercises_unless_requested(self):
+        fileless = self.course.get_exercise("questionnaire")
+        fileless.name = "Questionnaire"
+        fileless.accepts_file_submissions = False
+        fileless.save()
+        session = self.client.session
+        session["legacy_radar"] = False
+        session.save()
+
+        with patch("review.views._flagged_comparisons", return_value=[]):
+            hidden = views._build_course_home_data(self.course, False, 1)
+            shown = views._build_course_home_data(
+                self.course, False, 1, show_all_exercises=True
+            )
+
+        self.assertNotIn(fileless, hidden["exercises"])
+        self.assertIn(fileless, shown["exercises"])
+
+    @patch("review.views.generate_course_dolos_task.delay")
+    @patch("review.views._resolve_course_task_status", return_value={"status": "pending"})
+    def test_course_report_is_not_duplicated_by_another_session(
+        self, _resolve_status, enqueue
+    ):
+        caches["default"].set(views._course_report_lock_key(self.course), "already-running")
+        second_session = Client()
+        second_session.force_login(self.user)
+
+        response = second_session.get(
+            reverse("generate_course_dolos_async", kwargs={"course_key": self.course.key})
+        )
+
+        self.assertEqual(response.json()["status"], "queued")
+        self.assertEqual(response.json()["task_id"], "already-running")
+        enqueue.assert_not_called()
+        caches["default"].delete(views._course_report_lock_key(self.course))
+
+    @patch("review.views.refresh_course_submissions_task.delay", return_value=Mock(id="refresh-task"))
+    def test_submission_refresh_only_queues_the_current_exercise(self, enqueue):
+        response = self.client.post(
+            reverse(
+                "dolos_hub_refresh_submissions",
+                kwargs={"course_key": self.course.key},
+            ),
+            {"exercise_key": self.exercise.key, "next": "/"},
+        )
+
+        self.assertRedirects(response, "/", fetch_redirect_response=False)
+        enqueue.assert_called_once_with(self.course.key, self.exercise.pk)
 
     def test_course_report_button_preserves_selected_submission_scope(self):
         generate_url = reverse("generate_course_dolos_async", kwargs={"course_key": self.course.key})
@@ -1224,6 +1357,91 @@ class CreateCheatersheetComparisonTests(TestCase):
         self.assertEqual(self.client.get(urls[2] + "?cache_only=1").json()["status"], "ready")
         self.assertEqual(views._cached_task_status("lost", "missing", time.time() - 3600)["status"], "failed")
         async_result.assert_not_called()
+        store.clear()
+
+    @override_settings(CACHES={
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "course-report-empty"},
+        "course_report_progress": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "course-report-empty-progress",
+        },
+    })
+    def test_course_report_poll_uses_cached_result_even_when_no_reports_were_generated(self):
+        store = caches["course_report_progress"]
+        store.clear()
+        session = self.client.session
+        session["legacy_radar"] = False
+        session[views._course_report_task_session_key(self.course)] = "empty-task"
+        session[views._course_report_started_session_key(self.course)] = time.time()
+        session.save()
+        store.set(views._course_report_progress_cache_key("empty-task"), {
+            "report_ids": [],
+            "exercises_processed": 0,
+            "exercises_total": 2,
+            "exercises_failed": [{"key": "1", "name": "Ex", "error": "No submissions found for exercise 1"}],
+            "submissions_total": 0,
+            "reports_reused": 0,
+            "reports_generated": 0,
+        })
+        # The rpc result backend reports unknown/lost tasks as PENDING forever.
+        with patch("review.views.AsyncResult") as async_result:
+            async_result.return_value.state = "PENDING"
+            async_result.return_value.info = None
+            url = reverse(
+                "check_course_dolos_task",
+                kwargs={"course_key": self.course.key, "task_id": "empty-task"},
+            )
+            payload = self.client.get(url).json()
+        self.assertEqual(payload["status"], "failed")
+        self.assertIn("No submissions found", payload["message"])
+        async_result.assert_called_once()
+        store.clear()
+
+    @override_settings(CACHES={
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "course-report-progress"},
+        "course_report_progress": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "course-report-progress-results",
+        },
+    })
+    def test_course_report_poll_does_not_treat_progress_as_final_result(self):
+        store = caches["course_report_progress"]
+        store.clear()
+        store.set(views._course_report_progress_cache_key("running-task"), {
+            "phase": "refreshing",
+            "exercises_done": 1,
+            "exercises_total": 56,
+            "updated_at": time.time(),
+        })
+        with patch("review.views.AsyncResult") as async_result:
+            async_result.return_value.state = "PENDING"
+            async_result.return_value.info = None
+            payload = views._resolve_course_task_status(
+                self.course, "running-task", started_at=time.time()
+            )
+        self.assertEqual(payload["status"], "pending")
+        self.assertEqual(payload["exercises_done"], 1)
+        store.clear()
+
+    @override_settings(CACHES={
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "course-report-rpc"},
+        "course_report_progress": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "course-report-rpc-results",
+        },
+    })
+    def test_course_report_poll_recovers_consumed_success_result_from_cache(self):
+        store = caches["course_report_progress"]
+        store.clear()
+        store.set(views._course_report_progress_cache_key("finished-task"), {
+            "report_ids": ["REPORT"],
+            "exercises_processed": 1,
+            "exercises_total": 1,
+            "exercises_failed": [],
+        })
+        with patch("review.views.AsyncResult") as async_result:
+            async_result.return_value.state = "SUCCESS"
+            async_result.return_value.result = None
+            payload = views._resolve_course_task_status(self.course, "finished-task")
+        self.assertEqual(payload["status"], "ready")
+        self.assertEqual(payload["report_ids"], ["REPORT"])
         store.clear()
 
     def test_overview_returns_logged_503_for_cancelled_query_but_not_other_database_errors(self):
