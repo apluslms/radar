@@ -8,6 +8,10 @@ import os
 import codecs
 
 from django.conf import settings
+import logging
+
+
+logger = logging.getLogger("radar.data")
 
 
 def acquire_lock():
@@ -24,8 +28,20 @@ def get_text(exercise, name):
     name = name.replace("_STAFF", "")
     path = path_to_exercise(exercise, name)
     if os.path.exists(path):
-        with codecs.open(path, "r", "utf-8", "replace") as f:
-            return f.read()
+        chunks = []
+        null_bytes = 0
+        with open(path, "rb") as f:
+            while chunk := f.read(512):
+                null_bytes += chunk.count(b"\0")
+                if null_bytes > settings.SUBMISSION_NULL_BYTES_LIMIT:
+                    logger.warning(
+                        "Skipped %s: file exceeded the %d null-byte limit",
+                        path,
+                        settings.SUBMISSION_NULL_BYTES_LIMIT,
+                    )
+                    return ""
+                chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", "replace")
     return ""
 
 

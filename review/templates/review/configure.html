@@ -59,9 +59,9 @@ Simply retrieving the data does not modify the Radar database.
 <div class="well data-fetch">
     <h4>Manual</h4>
     {% csrf_token %}
-    <p>If exercises have not been configured for Radar, use this to fetch all submittable exercises from the data provider, and then pick manually what you want to add to Radar.</p>
+    <p>If exercises have not been configured for Radar, use this to fetch exercises that accept file submissions from the data provider, and then pick manually what you want to add to Radar.</p>
     <p>It is recommended to pre-configure all Radar settings in the exercise configuration files  in the course material instead of using this option.</p>
-    <button class="btn btn-default" name="provider-fetch-manual">Retrieve submittable exercises and pick manually</button>
+    <button class="btn btn-default" name="provider-fetch-manual">Retrieve file-submission exercises and pick manually</button>
 </div>
 
 <script id="pending-api-read" type="application/json">{{ pending_api_read.json|safe }}</script>

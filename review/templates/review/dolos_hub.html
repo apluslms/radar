@@ -55,8 +55,10 @@
 	<nav class="hub-tabs">
 		<a href="{% url 'course_home' course_key=course.key %}"
 		   role="button" class="secondary" title="Back to the course overview: pinned students, flags, downloads and settings">&#8962; Course home</a>
+		<a href="{{ request.path }}?{% if newest %}newest={{ newest }}{% elif include_all %}all=1{% endif %}{% if newest or include_all %}&amp;{% endif %}{% if not show_all_exercises %}show_all=1{% endif %}"
+		   role="button" class="secondary outline">{% if show_all_exercises %}Hide fileless{% else %}Show all{% endif %}</a>
 		{% for ex in exercises %}
-		<a href="{% url 'dolos_hub_exercise' course_key=course.key exercise_key=ex.key %}{% if newest %}?newest={{ newest }}{% elif include_all %}?all=1{% endif %}"
+		<a href="{% url 'dolos_hub_exercise' course_key=course.key exercise_key=ex.key %}{% if newest %}?newest={{ newest }}{% elif include_all or show_all_exercises %}?{% endif %}{% if include_all and newest %}&amp;{% endif %}{% if include_all %}all=1{% endif %}{% if show_all_exercises %}{% if include_all or newest %}&amp;{% endif %}show_all=1{% endif %}"
 		   role="button" class="{% if current_exercise.key != ex.key %}secondary outline{% endif %}"
 		   {% if ex.dolos_report_cached_best or ex.dolos_report_cached_all %}title="Cached:{% if ex.dolos_report_cached_best %} Best per student{% endif %}{% if ex.dolos_report_cached_all %} All submissions{% endif %}"{% endif %}>{{ ex.name }}{% if not newest %}{% if include_all and ex.dolos_report_cached_all or not include_all and ex.dolos_report_cached_best %}<span class="report-cached" aria-label="Report cached">&#10003;</span>{% endif %}{% endif %}</a>
 		{% endfor %}

@@ -1,5 +1,4 @@
 from django.test import TestCase
-import random
 
 from data.models import Course, Submission, Comparison, Student
 from aplus_client.django.models import ApiNamespace
@@ -19,19 +18,19 @@ class TestExerciseTable(TestCase):
         comparison_set = []
 
         for i in range(50):
-            student_a = Student(key=i + 1000, course=course)
-            student_b = Student(key=i + 2000, course=course)
+            student_a = Student(key=str(i + 1000), course=course)
+            student_b = Student(key=str(i + 2000), course=course)
             submission_a = Submission(
-                key=i + 1000, exercise=exercise, student=student_a, matched=True
+                key=str(i + 1000), exercise=exercise, student=student_a, matched=True
             )
             submission_b = Submission(
-                key=i + 2000, exercise=exercise, student=student_b, matched=True
+                key=str(i + 2000), exercise=exercise, student=student_b, matched=True
             )
 
             comparison = Comparison(
                 submission_a=submission_a,
                 submission_b=submission_b,
-                similarity=random.random(),
+                similarity=(i * 7 % 11) / 10,
             )
 
             comparison_set.append(comparison)
@@ -44,7 +43,7 @@ class TestExerciseTable(TestCase):
 
         sorted_comparison_set = sorted(
             set(comparison_set),
-            key=lambda comparison: comparison.similarity,
+            key=exercise.sort_key,
             reverse=True,
         )
 
