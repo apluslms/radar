@@ -138,7 +138,13 @@
 
 	<aside>
 		<section class="home-card">
-			<h4>Exercises</h4>
+			<h4>Exercises
+				{% if show_all_exercises %}
+				<a href="{{ request.path }}{% if include_all %}?all=1{% endif %}" style="float:right;font-size:.75rem;">Hide fileless exercises</a>
+				{% else %}
+				<a href="{{ request.path }}?show_all=1{% if include_all %}&amp;all=1{% endif %}" style="float:right;font-size:.75rem;">Show all exercises</a>
+				{% endif %}
+			</h4>
 			<div class="home-scroll">
 			<table class="home-table">
 				<tbody>

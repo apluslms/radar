@@ -1,6 +1,8 @@
 import os
 import logging
 
+from django.conf import settings
+
 from data import files
 from radar.config import tokenizer_config
 from provider.insert import submission_exists, insert_submission, prepare_submission
@@ -46,7 +48,20 @@ def _read_directory(path):
         file_path = os.path.join(path, file_name)
         if os.path.isfile(file_path):
             with open(file_path, "rb") as f:
-                file_map[file_name] = f.read().decode("utf-8", "ignore")
+                chunks = []
+                null_bytes = 0
+                while chunk := f.read(512):
+                    null_bytes += chunk.count(b"\0")
+                    if null_bytes > settings.SUBMISSION_NULL_BYTES_LIMIT:
+                        logger.warning(
+                            "Skipped %s: file exceeded the %d null-byte limit",
+                            file_path,
+                            settings.SUBMISSION_NULL_BYTES_LIMIT,
+                        )
+                        break
+                    chunks.append(chunk)
+                else:
+                    file_map[file_name] = b"".join(chunks).decode("utf-8", "ignore")
     return file_map
 
 

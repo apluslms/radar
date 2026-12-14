@@ -252,6 +252,8 @@ SUBMISSION_VIEW_WIDTH = 5
 # Maximum size of the HTTP response content in bytes when
 # requesting submission file contents from the provider.
 SUBMISSION_BYTES_LIMIT = 10**6
+SUBMISSION_NULL_BYTES_LIMIT = 64
+TOKENIZE_SUBMISSIONS = True
 
 # Parameters to stop matching submissions if an exercise gets too many similar submissions.
 # If at least AUTO_PAUSE_COUNT submissions exist, and the average similarity
@@ -356,17 +358,9 @@ LOGGING = {
             'level': 'ERROR',
             'class': 'django.utils.log.AdminEmailHandler',
         },
-        'applogfile': {
-            'level': 'DEBUG',
-            'class': 'logging.handlers.RotatingFileHandler',
-            'filename': os.path.join(BASE_DIR, 'logs', 'radar.log'),
-            'maxBytes': 1024 * 1024 * 15,  # 15 MB
-            'backupCount': 5,
-            'formatter': 'verbose',
-        },
     },
     'loggers': {
-        'radar': {'level': 'INFO', 'handlers': ['email', 'console', 'applogfile'], 'propagate': True},
+        'radar': {'level': 'INFO', 'handlers': ['email', 'console'], 'propagate': True},
     },
     'filters': {
         'require_debug_true': {

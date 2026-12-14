@@ -183,6 +183,11 @@ class Exercise(models.Model):
     name = models.CharField(
         max_length=255, default="unknown", help_text="Descriptive exercise name"
     )
+    accepts_file_submissions = models.BooleanField(
+        null=True,
+        blank=True,
+        help_text="Whether A+ reports that this exercise accepts file submissions",
+    )
     override_tokenizer = models.CharField(
         max_length=8, choices=settings.TOKENIZER_CHOICES, blank=True, null=True
     )

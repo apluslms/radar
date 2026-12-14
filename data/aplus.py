@@ -30,11 +30,19 @@ def get_submission_text(submission, config):
         # Stream over contents of submission file 'd' in chunks
         # Stop streaming if the file is too large
         response = api_client.do_get(d["url"], timeout=(3.2, 18), stream=True)
-        if response.encoding is None:
-            response.encoding = "utf-8"
         chunks = []
         total_length = 0
-        for chunk in response.iter_content(chunk_size=512, decode_unicode=True):
+        null_bytes = 0
+        for chunk in response.iter_content(chunk_size=512):
+            null_bytes += chunk.count(b"\0")
+            if null_bytes > settings.SUBMISSION_NULL_BYTES_LIMIT:
+                logger.warning(
+                    "Skipped %s: file exceeded the %d null-byte limit",
+                    d["url"],
+                    settings.SUBMISSION_NULL_BYTES_LIMIT,
+                )
+                response.close()
+                break
             total_length += len(chunk)
             if total_length > settings.SUBMISSION_BYTES_LIMIT:
                 logger.error(
@@ -42,10 +50,11 @@ def get_submission_text(submission, config):
                     d["url"],
                     settings.SUBMISSION_BYTES_LIMIT,
                 )
+                response.close()
                 break
             chunks.append(chunk)
         else:
-            files_data[d["filename"]] = ''.join(chunks)
+            files_data[d["filename"]] = b"".join(chunks).decode("utf-8", "replace")
     if not files_data:
         return None
     return files.join_files(files_data, tokenizer_config(submission.exercise.tokenizer))

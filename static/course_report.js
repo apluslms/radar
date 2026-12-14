@@ -104,6 +104,10 @@
 			if (data.phase === 'fetching') {
 				return 'Fetching submissions for ' + data.current_exercise + '\u2026';
 			}
+			if (data.phase === 'refreshing' || data.phase === 'reloading') {
+				return 'Refreshing submissions for ' + data.current_exercise + '\u2026 ' +
+					(data.exercises_remaining || 0) + ' exercise(s) left.';
+			}
 			if (data.phase === 'packaging') {
 				return 'Packaging ' + data.current_exercise + ' submissions\u2026';
 			}

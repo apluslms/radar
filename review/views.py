@@ -41,7 +41,13 @@ from kombu import Connection
 from cheatersheet.views import send_cheatersheet_comparison
 from data import graph
 from data.models import Comparison, Course, Exercise, ExerciseDolosReport, Student, Submission
-from provider.tasks import generate_course_dolos_task, recompare_all, refresh_course_submissions_task
+from provider.tasks import (
+    cancel_course_task,
+    generate_course_dolos_task,
+    inspect_course_tasks,
+    recompare_all,
+    refresh_course_submissions_task,
+)
 from radar.celery import app
 from radar.config import configured_function, provider_config
 from radar.settings import (
@@ -79,6 +85,73 @@ COURSE_REPORT_SLOW_START_HINT_SECONDS = 45
 # pylint: disable=no-else-return
 
 logger = logging.getLogger("radar.review")
+
+
+def _task_belongs_to_course(task, course):
+    args = task.get("args", [])
+    kwargs = task.get("kwargs", {})
+    values = list(args) + list(kwargs.values())
+    return course.key in values or course.pk in values or kwargs.get("course_key") == course.key
+
+
+@access_resource
+def task_monitor(request, course_key=None, course=None):
+    cache_key = "dolos_report:task_monitor:%d" % course.pk
+    lock_key = cache_key + ":lock"
+    store = _course_report_progress_cache()
+    if request.method == "POST":
+        task_id = request.POST.get("cancel_task")
+        if task_id:
+            snapshot = store.get(cache_key) or {}
+            known = next(
+                (
+                    task
+                    for task in snapshot.get("tasks", [])
+                    if task.get("id") == task_id
+                ),
+                None,
+            )
+            if known is None:
+                return JsonResponse(
+                    {"status": "failed", "error": "Task is not active for this course."},
+                    status=400,
+                )
+            try:
+                cancel_course_task.apply_async(args=(task_id,), queue="task_monitor")
+            except Exception:
+                logger.exception("Could not queue cancellation for task %s", task_id)
+                return JsonResponse(
+                    {"status": "failed", "error": "Could not request task cancellation."},
+                    status=503,
+                )
+            known["cancellation_requested"] = True
+            store.set(cache_key, snapshot, 30)
+            return JsonResponse(snapshot)
+        if store.add(lock_key, True, 30):
+            previous = store.get(cache_key)
+            if not previous:
+                store.set(cache_key, {"status": "pending", "tasks": [], "error": ""}, 30)
+            try:
+                inspect_course_tasks.apply_async(
+                    args=(course.pk, cache_key, lock_key),
+                    queue="task_monitor",
+                    expires=20,
+                )
+            except Exception:
+                store.delete(lock_key)
+                store.set(cache_key, {
+                    "status": "failed",
+                    "tasks": [],
+                    "error": "Could not queue the task inspection.",
+                }, 30)
+        return JsonResponse(store.get(cache_key) or {
+            "status": "pending", "tasks": [], "error": "",
+        })
+    if request.method == "GET":
+        return JsonResponse(store.get(cache_key) or {
+            "status": "idle", "tasks": [], "error": "",
+        })
+    return HttpResponseBadRequest("Invalid request method")
 
 
 @login_required
@@ -195,7 +268,13 @@ def course_home(request, course_key=None, course=None) -> HttpResponse:
     except (ValueError, TypeError):
         students_page = 1
     version = cache.get("course_home_version:%s" % course.pk, "initial")
-    state = background_result(request, course, "course_home", [include_all, students_page, version])
+    show_all_exercises = request.GET.get("show_all") == "1"
+    state = background_result(
+        request,
+        course,
+        "course_home",
+        [include_all, students_page, show_all_exercises, version],
+    )
     if request.GET.get("background") == "1":
         return JsonResponse(public_status(state))
     context = dict(state.get("result", {}))
@@ -203,18 +282,28 @@ def course_home(request, course_key=None, course=None) -> HttpResponse:
         "hierarchy": ((settings.APP_NAME, reverse("index")), (course.name, None)),
         "course": course,
         "include_all": include_all,
+        "show_all_exercises": show_all_exercises,
         "background_state": public_status(state),
         "course_report_task_status": _current_course_report_status(course, request),
     })
     return render(request, "review/course_home.html", context)
 
 
-def _build_course_home_data(course, include_all, students_page, report_progress=None):
+def _build_course_home_data(
+    course,
+    include_all,
+    students_page,
+    show_all_exercises=False,
+    report_progress=None,
+):
     if report_progress:
         report_progress("Loading exercises and pinned students...")
-    exercises = list(
-        course.exercises.only("id", "key", "name")
+    exercise_query = course.exercises.only(
+        "id", "key", "name", "accepts_file_submissions"
     )
+    if not show_all_exercises:
+        exercise_query = exercise_query.exclude(accepts_file_submissions=False)
+    exercises = list(exercise_query)
     exercises.sort(key=_natural_sort_key)
     pinned_students = list(course.students.filter(is_pinned=True))
 
@@ -1007,6 +1096,10 @@ def _course_report_task_cache_key(course):
     return "dolos_report:course_task:%d" % course.id
 
 
+def _course_report_lock_key(course):
+    return "dolos_report:course_lock:%d" % course.id
+
+
 def _course_report_latest_cache_key(course):
     return "dolos_report:course_latest:%d" % course.id
 
@@ -1162,8 +1255,10 @@ def _build_pending_task_payload(task_id, task_result, started_at=None):
     if not started_at:
         return payload
 
-    elapsed = time.time() - started_at
-    if elapsed > COURSE_REPORT_STALE_SECONDS:
+    now = time.time()
+    elapsed = now - started_at
+    last_update = payload.get("updated_at", started_at)
+    if now - last_update > COURSE_REPORT_STALE_SECONDS:
         return {
             "status": "failed",
             "task_id": task_id,
@@ -1288,12 +1383,24 @@ def _resolve_course_task_status(course, task_id, started_at=None):
             cached_progress = _course_report_progress_cache().get(_course_report_progress_cache_key(task_id))
         except Exception:
             cached_progress = None
-        if isinstance(cached_progress, dict) and cached_progress.get("report_ids"):
+        if isinstance(cached_progress, dict) and (
+            "report_ids" in cached_progress
+        ):
             return _build_success_task_payload(task_id, cached_progress)
         return pending_payload
 
     if state == "SUCCESS":
-        return _build_success_task_payload(task_id, task_result.result)
+        result = task_result.result
+        if result is None:
+            try:
+                cached_progress = _course_report_progress_cache().get(
+                    _course_report_progress_cache_key(task_id)
+                )
+            except Exception:
+                cached_progress = None
+            if isinstance(cached_progress, dict) and "report_ids" in cached_progress:
+                result = cached_progress
+        return _build_success_task_payload(task_id, result)
 
     if state in ("FAILURE", "ERROR", "REVOKED"):
         return {
@@ -1322,7 +1429,8 @@ def _cached_task_status(task_id, cache_key, started_at):
         return _build_success_task_payload(task_id, progress)
     if progress.get("phase") == "complete":
         return {"status": "ready", "task_id": task_id}
-    if started_at and time.time() - started_at > COURSE_REPORT_STALE_SECONDS:
+    last_update = progress.get("updated_at", started_at)
+    if started_at and time.time() - last_update > COURSE_REPORT_STALE_SECONDS:
         return {
             "status": "failed", "task_id": task_id,
             "message": (
@@ -1343,7 +1451,24 @@ def generate_course_dolos_async(request, course_key=None, course=None) -> JsonRe
 
     force = True
     include_all = request.GET.get("all") == "1"
-
+    lock_key = _course_report_lock_key(course)
+    locked_task_id = cache.get(lock_key)
+    if locked_task_id == "queueing":
+        return JsonResponse({
+            "status": "pending",
+            "message": "Course-wide Dolos report generation is already being queued.",
+        })
+    if locked_task_id:
+        locked_status = _resolve_course_task_status(course, locked_task_id)
+        if locked_status["status"] == "pending":
+            request.session[_course_report_task_session_key(course)] = locked_task_id
+            request.session.save()
+            return JsonResponse({
+                "status": "queued",
+                "task_id": locked_task_id,
+                "message": "Course-wide Dolos report generation is already running.",
+            })
+        cache.delete(lock_key)
     # Reuse a currently running task for this course so refreshes and repeated
     # clicks continue tracking one job instead of queueing duplicates.
     existing_task_id = request.session.get(_course_report_task_session_key(course))
@@ -1362,6 +1487,12 @@ def generate_course_dolos_async(request, course_key=None, course=None) -> JsonRe
         request.session.pop(_course_report_started_session_key(course), None)
         request.session.save()
 
+    if not cache.add(lock_key, "queueing", 5 * 60 * 60):
+        return JsonResponse({
+            "status": "pending",
+            "message": "Course-wide Dolos report generation is already being queued.",
+        })
+
     if force:
         request.session.pop(_course_report_task_session_key(course), None)
         request.session.pop(_course_report_started_session_key(course), None)
@@ -1370,7 +1501,13 @@ def generate_course_dolos_async(request, course_key=None, course=None) -> JsonRe
     _clear_latest_course_report(course, request)
 
     try:
-        task = generate_course_dolos_task.delay(course_key, force=force, include_all=include_all)
+        task = generate_course_dolos_task.delay(
+            course_key,
+            force=force,
+            include_all=include_all,
+            refresh_submissions=True,
+        )
+        cache.set(lock_key, task.id, 5 * 60 * 60)
     except Exception as first_exc:
         # A broker/channel error (e.g. RabbitMQ closing a channel after a
         # previous task held it too long) can leave a broken connection
@@ -1391,8 +1528,15 @@ def generate_course_dolos_async(request, course_key=None, course=None) -> JsonRe
                     pass
             except Exception:
                 pass  # Ignore errors during cleanup
-            task = generate_course_dolos_task.delay(course_key, force=force, include_all=include_all)
+            task = generate_course_dolos_task.delay(
+                course_key,
+                force=force,
+                include_all=include_all,
+                refresh_submissions=True,
+            )
+            cache.set(lock_key, task.id, 5 * 60 * 60)
         except Exception as exc:
+            cache.delete(lock_key)
             logger.exception("Failed to queue course-wide Dolos report for %s", course_key)
             return JsonResponse({
                 "status": "failed",
@@ -1453,6 +1597,7 @@ def check_course_dolos_task(request, course_key=None, task_id=None, course=None)
         primary_report_id = None
 
     if payload["status"] == "ready" and primary_report_id:
+        cache.delete(_course_report_lock_key(course))
         completed_at = now().isoformat()
         request.session[_course_report_latest_session_key(course)] = primary_report_id
         request.session[_course_report_completed_session_key(course)] = completed_at
@@ -1469,6 +1614,7 @@ def check_course_dolos_task(request, course_key=None, task_id=None, course=None)
         request.session.save()
         payload["completed_at"] = completed_at
     elif payload["status"] == "failed":
+        cache.delete(_course_report_lock_key(course))
         request.session.pop(_course_report_task_session_key(course), None)
         request.session.pop(_course_report_started_session_key(course), None)
         request.session.save()
@@ -1503,6 +1649,7 @@ def check_course_dolos_task_current(request, course_key=None, course=None) -> Js
             primary_report_id = None
 
         if payload["status"] == "ready" and primary_report_id:
+            cache.delete(_course_report_lock_key(course))
             completed_at = now().isoformat()
             request.session[_course_report_latest_session_key(course)] = primary_report_id
             request.session[_course_report_completed_session_key(course)] = completed_at
@@ -1521,6 +1668,7 @@ def check_course_dolos_task_current(request, course_key=None, course=None) -> Js
             request.session.save()
             payload["completed_at"] = completed_at
         elif payload["status"] == "failed":
+            cache.delete(_course_report_lock_key(course))
             request.session.pop(_course_report_task_session_key(course), None)
             request.session.pop(_course_report_started_session_key(course), None)
             request.session.save()
@@ -1646,7 +1794,10 @@ def dolos_hub(request, course_key=None, exercise_key=None, course=None, exercise
                 (exercise.name, None),
             ),
             "course": course,
-            "exercises": _dolos_hub_exercises(course),
+            "exercises": _dolos_hub_exercises(
+                course, request.GET.get("show_all") == "1"
+            ),
+            "show_all_exercises": request.GET.get("show_all") == "1",
             "current_exercise": exercise,
             "include_all": include_all,
             "newest": newest,
@@ -1688,11 +1839,19 @@ def dolos_hub_refresh_submissions(request, course_key=None, course=None) -> Http
     elif not exercises:
         messages.warning(request, "No exercises to refresh. Configure the course to import its exercises.")
     else:
+        exercise_key = request.POST.get("exercise_key")
+        exercise = course.exercises.filter(key=exercise_key).first()
+        if exercise is None:
+            messages.error(request, "Open an exercise page before refreshing its submissions.")
+            return redirect(
+                request.POST.get("next")
+                or reverse("dolos_hub", kwargs={"course_key": course.key})
+            )
         existing_task_id = request.session.get(_refresh_task_session_key(course))
         if existing_task_id and _resolve_refresh_task_status(existing_task_id)["status"] == "pending":
             messages.info(request, "Refreshing submissions is already running.")
         else:
-            task = refresh_course_submissions_task.delay(course.key)
+            task = refresh_course_submissions_task.delay(course.key, exercise.pk)
             request.session[_refresh_task_session_key(course)] = task.id
             request.session[_refresh_started_session_key(course)] = time.time()
     next_url = request.POST.get("next", "")
@@ -1722,7 +1881,10 @@ def _resolve_refresh_task_status(task_id, started_at=None):
                 payload.update(cached)
         except Exception:
             pass
-        if started_at and time.time() - started_at > COURSE_REPORT_STALE_SECONDS:
+        if payload.get("phase") == "complete":
+            return {"status": "ready", "task_id": task_id}
+        last_update = payload.get("updated_at", started_at)
+        if started_at and time.time() - last_update > COURSE_REPORT_STALE_SECONDS:
             return {
                 "status": "failed",
                 "task_id": task_id,
@@ -1771,8 +1933,11 @@ def _dolos_hub_scope(exercise, include_all, newest=None):
     return selected_count, exercise.submissions, not exercise.use_staff_submissions
 
 
-def _dolos_hub_exercises(course):
-    exercises = sorted(course.exercises.all(), key=_natural_sort_key)
+def _dolos_hub_exercises(course, show_all=False):
+    exercise_query = course.exercises.all()
+    if not show_all:
+        exercise_query = exercise_query.exclude(accepts_file_submissions=False)
+    exercises = sorted(exercise_query, key=_natural_sort_key)
     stored_modes = set(
         ExerciseDolosReport.objects.filter(exercise__course=course).values_list(
             "exercise_id", "include_all"

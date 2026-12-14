@@ -19,15 +19,16 @@
 <details class="dropdown hub-refresh-menu">
 	<summary role="button" class="secondary outline">&#8635; Refresh</summary>
 	<ul>
+		{% if current_exercise %}
 		<li>
 			<form id="hubRefreshForm" method="post" action="{% url 'dolos_hub_refresh_submissions' course_key=course.key %}"
-			      onsubmit="return confirm('Re-fetch all submissions for every exercise in this course from the provider? Existing submissions are replaced.');">
+			      onsubmit="return confirm('Re-fetch all submissions for this exercise from the provider? Existing submissions for this exercise are replaced.');">
 				{% csrf_token %}
+				<input type="hidden" name="exercise_key" value="{{ current_exercise.key }}">
 				<input type="hidden" name="next" value="{{ request.get_full_path }}">
-				<button type="submit">Re-fetch submissions<small>Download every exercise's submissions again from the provider</small></button>
+				<button type="submit">Re-fetch submissions<small>Download {{ current_exercise.name }} submissions again from the provider</small></button>
 			</form>
 		</li>
-		{% if current_exercise %}
 		<li>
 			<a href="{{ request.path }}?force=1{% if include_all %}&amp;all=1{% elif newest %}&amp;newest={{ newest }}{% endif %}">Re-run analysis for {{ current_exercise.name }}<small>Regenerate this exercise's Dolos report</small></a>
 		</li>
@@ -39,5 +40,5 @@
 	<p class="status-title" id="hubRefreshProgressText">Queuing submission re-fetch&hellip;</p>
 	<progress id="hubRefreshProgressBar"></progress>
 </div>
-<script src="{% static 'refresh_progress.js' %}?v=20261026"
+<script src="{% static 'refresh_progress.js' %}?v=20261202"
 	data-status-url="{% url 'check_refresh_submissions_task' course_key=course.key %}{% if cache_only_status %}?cache_only=1{% endif %}"></script>

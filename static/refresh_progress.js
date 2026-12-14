@@ -69,6 +69,10 @@
 			}
 			return base + '\u2026';
 		}
+		if (data.phase === 'reloading' && data.submissions_total) {
+			return 'Re-fetching submissions (' + (data.submissions_done || 0) + '/' +
+				data.submissions_total + ')\u2026';
+		}
 		if (data.phase === 'complete') {
 			var failed = data.exercises_failed && data.exercises_failed.length;
 			return failed
@@ -85,7 +89,11 @@
 		}
 		if (data.status === 'pending') {
 			showPanel(messageFor(data), false);
-			setBar(data.exercises_done, data.exercises_total);
+			setBar(
+				data.submissions_total ? data.submissions_done : data.exercises_done,
+				data.submissions_total || data.exercises_total
+			);
+			startPolling();
 			return;
 		}
 		stopPolling();

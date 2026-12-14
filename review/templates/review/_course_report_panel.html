@@ -16,6 +16,8 @@
 	.hub-course-progress .status-title { font-weight: 600; margin-bottom: .35rem; }
 	.hub-course-progress .status-title.status-error { color: #8a1f11; }
 	.hub-course-progress .status-hint { font-size: .8rem; color: var(--pico-muted-color); margin-top: .4rem; }
+	#courseTasksDialog { width: min(96vw, 1300px); max-width: none; }
+	#courseTasksDialog > article { width: 100%; max-width: none; }
 	.hub-course-progress progress { width: 100%; margin: .55rem 0 .2rem; }
 </style>
 
@@ -31,6 +33,7 @@
 {% endif %}
 <div class="hub-course-actions">
 	<button id="generateCourseBtn" type="button">Regenerate course reports</button>
+	<button id="courseTasksBtn" type="button" class="secondary outline">Course tasks</button>
 </div>
 
 <div class="hub-course-meta" id="hubCourseMeta">
@@ -43,7 +46,23 @@
 	<p class="status-hint" id="hubCourseProgressHint" style="display:none;">{{ course_report_task_status.hint }}</p>
 </div>
 
+<dialog id="courseTasksDialog">
+	<article>
+		<header>
+			<button id="courseTasksClose" type="button" class="close" aria-label="Close"></button>
+			<strong>Course tasks</strong>
+		</header>
+		<p id="courseTasksStatus">Loading tasks&hellip;</p>
+		<table id="courseTasksTable" style="display:none">
+			<thead><tr><th>State</th><th>Task</th><th>Progress</th><th>Worker</th><th>Duplicates</th><th></th></tr></thead>
+			<tbody></tbody>
+		</table>
+	</article>
+</dialog>
+
 <script src="{% static 'course_report.js' %}?v=20261028"
 	data-generate-url="{% url 'generate_course_dolos_async' course_key=course.key %}?all={% if include_all %}1{% else %}0{% endif %}"
 	data-check-url-template="{% url 'check_course_dolos_task' course_key=course.key task_id='__TASK__' %}{% if cache_only_status %}?cache_only=1{% endif %}"
 	data-check-current-url="{% url 'check_course_dolos_task_current' course_key=course.key %}{% if cache_only_status %}?cache_only=1{% endif %}"></script>
+<script src="{% static 'course_tasks.js' %}"
+	data-url="{% url 'task_monitor' course_key=course.key %}"></script>

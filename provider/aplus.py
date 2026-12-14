@@ -1,5 +1,6 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from threading import local
 import time
 from django.conf import settings
 import requests
@@ -116,12 +117,12 @@ def recompare(exercise, config):
         matcher_tasks.match_exercise(exercise.id)
 
 
-_api_client = None
+_api_clients = local()
 
 
 def get_api_client(course):
     """
-    Return the (shared) AplusTokenClient of the radar robot user.
+    Return this thread's reusable AplusTokenClient of the radar robot user.
 
     The client is reused across calls instead of built fresh each time so its
     underlying requests.Session keeps its connection pool (TCP/TLS keep-alive)
@@ -130,18 +131,14 @@ def get_api_client(course):
     used to select the client (a single robot token/session serves every
     course), but is kept in the signature since callers pass it.
     """
-    global _api_client
-    if _api_client is None:
+    # The client's Session and mutable TTL cache must not be shared across threads.
+    if not hasattr(_api_clients, "client"):
         client = AplusTokenClient(settings.APLUS_ROBOT_TOKEN)
-        # Default adapter pool (10 connections) is too small once several
-        # submissions are fetched concurrently (see review/dolos_reports.py's
-        # ThreadPoolExecutor); size it generously so threads reuse connections
-        # instead of opening new ones or blocking for a free slot.
         adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32)
         client.session.mount("https://", adapter)
         client.session.mount("http://", adapter)
-        _api_client = client
-    return _api_client
+        _api_clients.client = client
+    return _api_clients.client
 
 
 def _update_course_roster(course, roster_rows):
@@ -196,14 +193,23 @@ def import_missing_course_metadata(course, refresh=False):
                 (
                     URLKeyField.safe_version(str(exercise_data["id"])),
                     exercise_data.get("display_name"),
+                    has_submittable_files(exercise_data),
                 )
                 for exercise_data in submittable_exercises(data.get("exercises", []))
+            ]
+            fileless_flags = [
+                (
+                    URLKeyField.safe_version(str(exercise_data["id"])),
+                    False,
+                )
+                for exercise_data in leaf_exercises(data.get("exercises", []))
+                if has_submittable_files(exercise_data) is False
             ]
             logger.info(
                 "A+ refresh exercises fetched course=%s count=%s seconds=%.3f",
                 course.pk, len(rows), time.monotonic() - started,
             )
-            return rows
+            return rows, fileless_flags
 
         def load_roster():
             started = time.monotonic()
@@ -225,18 +231,38 @@ def import_missing_course_metadata(course, refresh=False):
         with ThreadPoolExecutor(max_workers=2) as executor:
             exercise_rows = executor.submit(load_exercises)
             roster_rows = executor.submit(load_roster)
-            exercise_rows = exercise_rows.result()
+            exercise_rows, fileless_flags = exercise_rows.result()
             roster_rows = roster_rows.result()
 
         update_started = time.monotonic()
         Exercise.objects.bulk_create(
             [
-                Exercise(course=course, key=exercise_key, name=exercise_name or exercise_key)
-                for exercise_key, exercise_name in exercise_rows
+                Exercise(
+                    course=course,
+                    key=exercise_key,
+                    name=exercise_name or exercise_key,
+                    accepts_file_submissions=accepts_files,
+                )
+                for exercise_key, exercise_name, accepts_files in exercise_rows
             ],
             ignore_conflicts=True,
             batch_size=500,
         )
+        flags = {
+            exercise_key: accepts_files
+            for exercise_key, _exercise_name, accepts_files in exercise_rows
+        }
+        flags.update(fileless_flags)
+        if flags:
+            existing = list(course.exercises.filter(key__in=flags))
+            changed = []
+            for exercise in existing:
+                accepts_files = flags[exercise.key]
+                if exercise.accepts_file_submissions is not accepts_files:
+                    exercise.accepts_file_submissions = accepts_files
+                    changed.append(exercise)
+            if changed:
+                Exercise.objects.bulk_update(changed, ["accepts_file_submissions"])
 
         student_count, renamed_count = _update_course_roster(course, roster_rows)
         logger.info(
@@ -438,26 +464,48 @@ def leafs_with_radar_config(exercises, course):
     if not exercises:
         return
     for exercise in exercises:
-        child_exercises = exercise.get("exercises")
+        # AplusApiDict.get() fetches details for missing keys, even on a leaf.
+        child_exercises = exercise.get("exercises") if "exercises" in exercise.keys() else None
         if child_exercises:
             yield from leafs_with_radar_config(child_exercises, course)
+        elif has_submittable_files(exercise) is False:
+            continue
         else:
             radar_config = get_radar_config(exercise, course)
             if radar_config:
                 yield radar_config
 
 
-def submittable_exercises(exercises):
-    """
-    Return an iterator yielding dictionaries of leaf exercises that are submittable.
-    """
+def has_submittable_files(exercise):
+    """Return whether A+ says an exercise accepts files, or None if unknown."""
+    if "has_submittable_files" in exercise.keys():
+        return bool(exercise["has_submittable_files"])
+    return None
+
+
+def leaf_exercises(exercises):
+    """Yield leaf exercise objects from an A+ course tree."""
     if not exercises:
         return
     for exercise in exercises:
-        child_exercises = exercise.get("exercises")
+        child_exercises = exercise.get("exercises") if "exercises" in exercise.keys() else None
         if child_exercises:
-            yield from submittable_exercises(child_exercises)
-        elif "is_submittable" in exercise and exercise["is_submittable"]:
+            yield from leaf_exercises(child_exercises)
+        else:
+            yield exercise
+
+
+def submittable_exercises(exercises):
+    """
+    Return leaf exercises that accept file submissions.
+    """
+    for exercise in leaf_exercises(exercises):
+        accepts_files = has_submittable_files(exercise)
+        if accepts_files is True or (
+            accepts_files is None
+            and "is_submittable" in exercise
+            and exercise["is_submittable"]
+        ):
             yield exercise
 
 

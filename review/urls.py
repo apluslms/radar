@@ -47,6 +47,7 @@ from review.views import (
     student_group_hub,
     dolos_mini_comparison,
     toggle_radar_mode,
+    task_monitor,
 )
 
 
@@ -75,6 +76,11 @@ urlpatterns = [
         r'^(?P<course_key>\w+)/home/$',
         course_home,
         name='course_home'
+    ),
+    re_path(
+        r'^(?P<course_key>\w+)/tasks/$',
+        task_monitor,
+        name='task_monitor'
     ),
     re_path(
         r'^(?P<course_key>\w+)/home/students/(?P<student_key>\w+)/pin/$',
